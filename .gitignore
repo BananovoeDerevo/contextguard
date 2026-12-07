@@ -1,6 +1,7 @@
 /target
 *.pdb
 .DS_Store
+contextguard.sarif
 # The intentionally-dangerous demo fixture is the one exception:
 # it must be committed so users can run the demo. It contains only
 # well-known documentation example credentials, never real secrets.

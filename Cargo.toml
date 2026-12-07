@@ -1,6 +1,6 @@
 [package]
 name = "contextguard"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.74"
 description = "Stop your AI agent from reading your secrets — and your wallet. A blazing-fast Rust CLI that audits repo context for leaked secrets, prompt injection and wasted tokens before you feed it to Claude, Cursor or Copilot."

@@ -1,0 +1,109 @@
+name: ContextGuard
+
+# Reusable workflow — call it from your own repo like:
+#
+#   jobs:
+#     contextguard:
+#       permissions:
+#         contents: read
+#         security-events: write   # needed only for SARIF upload
+#       uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.2.0
+#       with:
+#         strict: true
+#         format: sarif
+#         upload_sarif: true
+#
+# See docs/integrations.md for all inputs.
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: "Path to scan (relative to the caller repo root)"
+        required: false
+        default: "."
+        type: string
+      strict:
+        description: "Fail on high findings too, not just critical"
+        required: false
+        default: false
+        type: boolean
+      format:
+        description: "Output format: text | json | sarif"
+        required: false
+        default: "text"
+        type: string
+      baseline:
+        description: "Baseline file (in the caller repo) suppressing accepted findings"
+        required: false
+        default: ""
+        type: string
+      price_per_mtok:
+        description: "USD per 1M input tokens for waste estimates (empty = default $3.00)"
+        required: false
+        default: ""
+        type: string
+      crate_version:
+        description: "Pin a crates.io version (empty = latest)"
+        required: false
+        default: ""
+        type: string
+      upload_sarif:
+        description: "Upload SARIF results to GitHub code scanning (requires format: sarif)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    name: ContextGuard scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install ContextGuard from crates.io
+        env:
+          CRATE_VERSION: ${{ inputs.crate_version }}
+        run: |
+          if [ -n "$CRATE_VERSION" ]; then
+            cargo install contextguard --version "$CRATE_VERSION" --locked
+          else
+            cargo install contextguard --locked
+          fi
+
+      - name: Run ContextGuard
+        id: scan
+        env:
+          INPUT_PATH: ${{ inputs.path }}
+          INPUT_STRICT: ${{ inputs.strict }}
+          INPUT_FORMAT: ${{ inputs.format }}
+          INPUT_BASELINE: ${{ inputs.baseline }}
+          INPUT_PRICE: ${{ inputs.price_per_mtok }}
+        run: |
+          args=(scan "$INPUT_PATH")
+          if [ "$INPUT_STRICT" = "true" ]; then args+=(--strict); fi
+          if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
+          if [ -n "$INPUT_PRICE" ]; then args+=(--price-per-mtok "$INPUT_PRICE"); fi
+          status=0
+          case "$INPUT_FORMAT" in
+            sarif) contextguard "${args[@]}" --sarif > contextguard.sarif || status=$? ;;
+            json)  contextguard "${args[@]}" --json || status=$? ;;
+            text|"") contextguard "${args[@]}" || status=$? ;;
+            *) echo "Unknown format '$INPUT_FORMAT' (expected text, json or sarif)" >&2; exit 2 ;;
+          esac
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Upload SARIF to code scanning
+        if: ${{ always() && inputs.format == 'sarif' && inputs.upload_sarif }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: contextguard.sarif
+          category: contextguard

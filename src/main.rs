@@ -4,7 +4,7 @@
 //! and bloated / duplicated / generated context that wastes LLM tokens.
 //! Zero runtime dependencies: one static binary, std-only, offline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::IsTerminal;
@@ -138,6 +138,24 @@ struct ScanResult {
     notable_files: Vec<FileStat>,
     context_files: Vec<FileStat>,
     elapsed_ms: u128,
+    price_per_m_tokens_usd: f64,
+    suppressed_by_baseline: usize,
+}
+
+/// Knobs for a scan run: token pricing + baseline suppressions.
+#[derive(Clone)]
+struct ScanOptions {
+    price_per_m_tokens_usd: f64,
+    baseline_fingerprints: Option<HashSet<String>>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions {
+            price_per_m_tokens_usd: default_price_per_m_tokens(),
+            baseline_fingerprints: None,
+        }
+    }
 }
 
 impl ScanResult {
@@ -148,7 +166,7 @@ impl ScanResult {
             .count()
     }
     fn cost_per_1000_runs_usd(&self) -> f64 {
-        self.wasted_tokens as f64 * PRICE_PER_M_TOKENS_USD / 1_000_000.0 * 1000.0
+        self.wasted_tokens as f64 * self.price_per_m_tokens_usd / 1_000_000.0 * 1000.0
     }
 }
 
@@ -223,8 +241,60 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn cost_usd(tokens: usize) -> f64 {
-    tokens as f64 * PRICE_PER_M_TOKENS_USD / 1_000_000.0
+fn cost_usd(tokens: usize, price_per_m_tokens_usd: f64) -> f64 {
+    tokens as f64 * price_per_m_tokens_usd / 1_000_000.0
+}
+
+fn default_price_per_m_tokens() -> f64 {
+    env::var("CONTEXTGUARD_PRICE_PER_M_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(PRICE_PER_M_TOKENS_USD)
+}
+
+/// FNV-1a (64-bit): tiny, stable across processes — exactly what baseline
+/// fingerprints need (std's DefaultHasher is deliberately randomized).
+fn fnv1a_hex(s: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:016x}", hash)
+}
+
+/// Line numbers are intentionally excluded: a baselined finding should stay
+/// suppressed when unrelated edits shift it up or down the file.
+fn finding_fingerprint(f: &Finding) -> String {
+    fnv1a_hex(&format!(
+        "{}|{}|{}|{}",
+        f.kind, f.path, f.message, f.preview
+    ))
+}
+
+fn load_baseline_fingerprints(path: &Path) -> Result<HashSet<String>, String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read baseline {}: {}", path.display(), e))?;
+    let mut out = HashSet::new();
+    let mut rest = content.as_str();
+    while let Some(pos) = rest.find("\"fingerprint\"") {
+        let after = &rest[pos + "\"fingerprint\"".len()..];
+        let Some(colon) = after.find(':') else { break };
+        let value = after[colon + 1..].trim_start();
+        let Some(stripped) = value.strip_prefix('"') else {
+            rest = after;
+            continue;
+        };
+        match stripped.find('"') {
+            Some(end) => {
+                out.insert(stripped[..end].to_string());
+                rest = &stripped[end..];
+            }
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 /// Wildcard match where `*` matches any run of characters (including `/`).
@@ -444,6 +514,10 @@ fn generic_assignment(line: &str, low: &str) -> Option<(String, String, &'static
         "num_tokens",
         "total_tokens",
         "tokens_used",
+        // Pricing/count identifiers like `price_per_m_tokens_usd` contain
+        // the substring "token" but are never credentials.
+        "_tokens",
+        "tokens_",
     ];
     if skip_markers.iter().any(|m| low.contains(m)) {
         return None;
@@ -763,6 +837,12 @@ fn collect_files(root: &Path, patterns: &[String]) -> (Vec<PathBuf>, usize) {
                 }
                 stack.push(path.clone());
             } else {
+                // Our own generated artifacts quote findings verbatim —
+                // scanning them would just re-flag the baseline/SARIF.
+                if name == ".contextguard-baseline.json" || name == "contextguard.sarif" {
+                    skipped += 1;
+                    continue;
+                }
                 if is_ignored(&rel, patterns) {
                     skipped += 1;
                     continue;
@@ -799,19 +879,12 @@ fn grade_for(score: i32) -> char {
     }
 }
 
-fn scan(root: &Path) -> ScanResult {
-    let start = Instant::now();
-    let patterns = if root.is_dir() {
-        read_ignore_patterns(root)
-    } else {
-        Vec::new()
-    };
-    let (files, mut skipped) = collect_files(root, &patterns);
+fn process_chunk(files: &[PathBuf], root: &Path) -> (Vec<Finding>, Vec<FileStat>, usize, usize) {
     let mut findings: Vec<Finding> = Vec::new();
     let mut stats: Vec<FileStat> = Vec::new();
+    let mut skipped = 0usize;
     let mut total_bytes = 0usize;
-
-    for file in &files {
+    for file in files {
         let raw = match fs::read(file) {
             Ok(r) => r,
             Err(_) => {
@@ -839,6 +912,64 @@ fn scan(root: &Path) -> ScanResult {
         };
         let stat = scan_content(&rel, file, &content, &mut findings);
         stats.push(stat);
+    }
+    (findings, stats, skipped, total_bytes)
+}
+
+fn scan(root: &Path) -> ScanResult {
+    scan_with_options(root, &ScanOptions::default())
+}
+
+fn scan_with_options(root: &Path, opts: &ScanOptions) -> ScanResult {
+    let start = Instant::now();
+    let patterns = if root.is_dir() {
+        read_ignore_patterns(root)
+    } else {
+        Vec::new()
+    };
+    let (files, mut skipped) = collect_files(root, &patterns);
+    let (mut findings, stats, total_bytes) = if files.len() < 32 {
+        // Small repos: thread spawn costs more than it saves.
+        let (f, s, sk, b) = process_chunk(&files, root);
+        skipped += sk;
+        (f, s, b)
+    } else {
+        // Large/monorepo: contiguous chunks across scoped worker threads.
+        // Chunk order == sorted file order, so merged output stays stable.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || process_chunk(chunk, root)))
+                .collect();
+            let mut merged_findings: Vec<Finding> = Vec::new();
+            let mut merged_stats: Vec<FileStat> = Vec::new();
+            let mut merged_skipped = 0usize;
+            let mut merged_bytes = 0usize;
+            for handle in handles {
+                let (f, s, sk, b) = handle.join().expect("scan worker panicked");
+                merged_findings.extend(f);
+                merged_stats.extend(s);
+                merged_skipped += sk;
+                merged_bytes += b;
+            }
+            skipped += merged_skipped;
+            (merged_findings, merged_stats, merged_bytes)
+        })
+    };
+    let files_scanned = stats.len();
+
+    // Baseline: accepted findings are suppressed before scoring/exit codes.
+    let mut suppressed_by_baseline = 0usize;
+    if let Some(set) = &opts.baseline_fingerprints {
+        let before = findings.len();
+        findings.retain(|f| !set.contains(&finding_fingerprint(f)));
+        suppressed_by_baseline = before - findings.len();
     }
 
     let total_tokens: usize = stats.iter().map(|s| s.tokens).sum();
@@ -890,7 +1021,7 @@ fn scan(root: &Path) -> ScanResult {
 
     ScanResult {
         root: root.display().to_string(),
-        files_scanned: files.len(),
+        files_scanned,
         files_skipped: skipped,
         total_bytes,
         total_tokens,
@@ -901,6 +1032,8 @@ fn scan(root: &Path) -> ScanResult {
         notable_files: notable,
         context_files,
         elapsed_ms: start.elapsed().as_millis(),
+        price_per_m_tokens_usd: opts.price_per_m_tokens_usd,
+        suppressed_by_baseline,
     }
 }
 
@@ -983,9 +1116,16 @@ fn print_human(r: &ScanResult, pal: &Palette) {
     if r.wasted_tokens > 0 {
         println!(
             "  💸 Est. waste: ${:.4}/run · ${:.2} per 1,000 agent runs · ${:.2} per 10,000 runs",
-            cost_usd(r.wasted_tokens),
+            cost_usd(r.wasted_tokens, r.price_per_m_tokens_usd),
             r.cost_per_1000_runs_usd(),
             r.cost_per_1000_runs_usd() * 10.0
+        );
+    }
+    if r.suppressed_by_baseline > 0 {
+        println!(
+            "  {} {} finding(s) suppressed by baseline",
+            pal.dim("·"),
+            r.suppressed_by_baseline
         );
     }
     println!();
@@ -1073,7 +1213,10 @@ fn print_human(r: &ScanResult, pal: &Palette) {
     }
     println!(
         "{}",
-        pal.dim("Estimates use ~4 chars/token and $3.00 / 1M input tokens. Offline, no code leaves this machine.")
+        pal.dim(&format!(
+            "Estimates use ~4 chars/token and ${:.2} / 1M input tokens. Offline, no code leaves this machine.",
+            r.price_per_m_tokens_usd
+        ))
     );
 }
 
@@ -1094,6 +1237,14 @@ fn print_json(r: &ScanResult) {
     s.push_str(&format!("  \"score\": {},\n", r.score));
     s.push_str(&format!("  \"grade\": \"{}\",\n", r.grade));
     s.push_str(&format!("  \"elapsed_ms\": {},\n", r.elapsed_ms));
+    s.push_str(&format!(
+        "  \"price_per_m_tokens_usd\": {},\n",
+        r.price_per_m_tokens_usd
+    ));
+    s.push_str(&format!(
+        "  \"suppressed_by_baseline\": {},\n",
+        r.suppressed_by_baseline
+    ));
     s.push_str("  \"findings\": [");
     for (i, f) in r.findings.iter().enumerate() {
         if i > 0 {
@@ -1157,6 +1308,167 @@ fn print_json(r: &ScanResult) {
     println!("{}", s);
 }
 
+fn sarif_level(severity: &str) -> &'static str {
+    match severity {
+        "critical" | "high" => "error",
+        "medium" => "warning",
+        _ => "note",
+    }
+}
+
+fn rule_description(kind: &str) -> &'static str {
+    match kind {
+        "aws-access-key" => "AWS access key ID in AI context",
+        "github-token" => "GitHub token in AI context",
+        "api-key" => "API key (sk-…) in AI context",
+        "stripe-key" => "Stripe live key in AI context",
+        "google-api-key" => "Google API key in AI context",
+        "slack-token" => "Slack token in AI context",
+        "jwt" => "JWT-shaped token in AI context",
+        "bearer-token" => "Bearer token in AI context",
+        "private-key" => "Private key block in AI context",
+        "hardcoded-secret" => "Hardcoded credential in AI context",
+        "prompt-injection" => "Prompt-injection phrase in AI context",
+        "hidden-unicode" => "Invisible/bidirectional unicode in AI context",
+        _ => "ContextGuard finding in AI context",
+    }
+}
+
+/// SARIF 2.1.0 output — uploadable to GitHub code scanning:
+/// `contextguard scan . --sarif > cg.sarif` +
+/// `github/codeql-action/upload-sarif@v3` with `sarif_file: cg.sarif`.
+fn print_sarif(r: &ScanResult) {
+    // Unique rules, in first-seen (severity-sorted) order, with the worst
+    // level observed for that kind as the rule default.
+    let mut rules: Vec<(&str, &str)> = Vec::new(); // (kind, level)
+    for f in &r.findings {
+        match rules.iter_mut().find(|(k, _)| *k == f.kind.as_str()) {
+            Some((_, level)) => {
+                if f.severity == "critical" || f.severity == "high" {
+                    *level = "error";
+                }
+            }
+            None => rules.push((&f.kind, sarif_level(f.severity))),
+        }
+    }
+    let rules_json = rules
+        .iter()
+        .map(|(kind, level)| {
+            format!(
+                "{{\"id\": \"{}\", \"name\": \"{}\", \"shortDescription\": {{\"text\": \"{}\"}}, \"fullDescription\": {{\"text\": \"{}\"}}, \"defaultConfiguration\": {{\"level\": \"{}\"}}}}",
+                json_escape(kind),
+                json_escape(kind),
+                json_escape(rule_description(kind)),
+                json_escape(rule_description(kind)),
+                level
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let results_json = r
+        .findings
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"ruleId\": \"{}\", \"level\": \"{}\", \"message\": {{\"text\": \"{}\"}}, \"locations\": [{{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"{}\"}}, \"region\": {{\"startLine\": {}}}}}}}], \"partialFingerprints\": {{\"contextguardFingerprint/v1\": \"{}\"}}}}",
+                json_escape(&f.kind),
+                sarif_level(f.severity),
+                json_escape(&format!(
+                    "{} {}:{} — {} ({})",
+                    f.severity, f.path, f.line, f.message, f.preview
+                )),
+                json_escape(&f.path),
+                f.line.max(1),
+                finding_fingerprint(f)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    println!(
+        "{{\"$schema\": \"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json\", \"version\": \"2.1.0\", \"runs\": [{{\"tool\": {{\"driver\": {{\"name\": \"contextguard\", \"version\": \"{}\", \"informationUri\": \"https://github.com/BananovoeDerevo/contextguard\", \"rules\": [{}]}}}}, \"properties\": {{\"score\": {}, \"grade\": \"{}\", \"suppressedByBaseline\": {}}}, \"results\": [{}]}}]}}",
+        VERSION,
+        rules_json,
+        r.score,
+        r.grade,
+        r.suppressed_by_baseline,
+        results_json
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Baseline generation
+// ---------------------------------------------------------------------------
+
+fn cmd_baseline(args: &[String]) -> i32 {
+    let mut positional: Vec<&str> = Vec::new();
+    for a in args {
+        if !a.starts_with('-') {
+            positional.push(a.as_str());
+        }
+    }
+    let root = positional
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if !root.exists() {
+        eprintln!("Path does not exist: {}", root.display());
+        return 2;
+    }
+    let output = positional.get(1).map(PathBuf::from).unwrap_or_else(|| {
+        if root.is_dir() {
+            root.join(".contextguard-baseline.json")
+        } else {
+            PathBuf::from(".contextguard-baseline.json")
+        }
+    });
+    let r = scan(&root);
+    let mut s = String::new();
+    s.push_str("{\n");
+    s.push_str("  \"tool\": \"contextguard\",\n");
+    s.push_str(&format!("  \"version\": \"{}\",\n", VERSION));
+    s.push_str(&format!("  \"scan_path\": \"{}\",\n", json_escape(&r.root)));
+    s.push_str(&format!("  \"findings_count\": {},\n", r.findings.len()));
+    s.push_str(
+        "  \"note\": \"Findings baselined here are suppressed by `contextguard scan --baseline <this-file>`. Fingerprints ignore line numbers, so edits that shift lines keep the suppression.\",\n",
+    );
+    s.push_str("  \"findings\": [");
+    for (i, f) in r.findings.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "\n    {{\"fingerprint\": \"{}\", \"severity\": \"{}\", \"kind\": \"{}\", \"path\": \"{}\", \"line\": {}, \"message\": \"{}\"}}",
+            finding_fingerprint(f),
+            f.severity,
+            json_escape(&f.kind),
+            json_escape(&f.path),
+            f.line,
+            json_escape(&f.message)
+        ));
+    }
+    if !r.findings.is_empty() {
+        s.push_str("\n  ");
+    }
+    s.push_str("]\n}\n");
+    match fs::write(&output, s) {
+        Ok(()) => {
+            println!(
+                "Wrote {} finding(s) to {} — suppress them with: contextguard scan . --baseline {}",
+                r.findings.len(),
+                output.display(),
+                output.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Cannot write {}: {}", output.display(), e);
+            2
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prune
 // ---------------------------------------------------------------------------
@@ -1201,14 +1513,33 @@ fn cmd_prune(args: &[String]) -> i32 {
     let mut write = false;
     let mut check = false;
     let mut json = false;
-    for a in args {
-        match a.as_str() {
+    let mut price = default_price_per_m_tokens();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--write" | "-w" => write = true,
             "--check" => check = true,
             "--json" => json = true,
+            "--price-per-mtok" | "--price-per-m-tokens" => {
+                i += 1;
+                match args
+                    .get(i)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| *v > 0.0)
+                {
+                    Some(v) => price = v,
+                    None => {
+                        eprintln!(
+                            "--price-per-mtok needs a positive number, e.g. --price-per-mtok 15"
+                        );
+                        return 2;
+                    }
+                }
+            }
             s if !s.starts_with('-') && file.is_none() => file = Some(PathBuf::from(s)),
             _ => {}
         }
+        i += 1;
     }
     let Some(path) = file else {
         eprintln!("Usage: contextguard prune <FILE> [--write|--check] [--json]");
@@ -1233,12 +1564,13 @@ fn cmd_prune(args: &[String]) -> i32 {
     let name = path.display().to_string().replace('\\', "/");
     if json {
         println!(
-            "{{\"path\": \"{}\", \"tokens_before\": {}, \"tokens_after\": {}, \"tokens_saved\": {}, \"saved_percent\": {:.1}}}",
+            "{{\"path\": \"{}\", \"tokens_before\": {}, \"tokens_after\": {}, \"tokens_saved\": {}, \"saved_percent\": {:.1}, \"price_per_m_tokens_usd\": {}}}",
             json_escape(&name),
             before,
             after,
             saved,
-            pct
+            pct,
+            price
         );
     } else {
         println!(
@@ -1248,7 +1580,7 @@ fn cmd_prune(args: &[String]) -> i32 {
             fmt_num(after),
             fmt_num(saved),
             pct,
-            saved as f64 * PRICE_PER_M_TOKENS_USD / 1_000_000.0 * 1000.0
+            saved as f64 * price / 1_000_000.0 * 1000.0
         );
         if !write && !check {
             println!("(dry run — add --write to overwrite, --check for CI)");
@@ -1274,6 +1606,7 @@ const HELP: &str = r#"ContextGuard — audit a repo before your AI agent reads i
 
 USAGE:
   contextguard [scan] [PATH] [OPTIONS]     Scan a directory (default: .)
+  contextguard baseline [PATH] [OUT]       Record current findings as accepted
   contextguard prune <FILE> [OPTIONS]      Shrink a bloated prompt/instruction file
   contextguard init [PATH]                 Create a starter .contextguardignore
   contextguard bench [PATH]                Scan + report throughput
@@ -1281,7 +1614,11 @@ USAGE:
 
 SCAN OPTIONS:
   --json              Machine-readable output (CI-friendly)
+  --sarif             SARIF 2.1.0 output for GitHub code scanning
   --strict            Exit 1 on high findings too (default: exit 1 only on critical)
+  --baseline <FILE>   Suppress findings recorded in a baseline file
+  --price-per-mtok N  Input price USD/1M tokens for estimates (default $3,
+                      or env CONTEXTGUARD_PRICE_PER_M_TOKENS)
   --no-color          Disable ANSI colors
   -h, --help          Show this help
 
@@ -1289,11 +1626,15 @@ PRUNE OPTIONS:
   --write             Overwrite the file in place (default: print savings only)
   --check             Exit 1 if >1% of tokens can be pruned (CI)
   --json              Machine-readable output
+  --price-per-mtok N  Input price USD/1M tokens for savings estimates
 
 EXAMPLES:
   contextguard scan .
   contextguard scan examples/dangerous --json
-  contextguard scan . --strict
+  contextguard scan . --strict --price-per-mtok 15
+  contextguard scan . --sarif > contextguard.sarif
+  contextguard baseline .
+  contextguard scan . --baseline .contextguard-baseline.json
   contextguard prune CLAUDE.md --write
 
 SAFETY:
@@ -1385,30 +1726,89 @@ fn main() {
         "prune" => exit(cmd_prune(rest)),
         "init" => exit(cmd_init(rest)),
         "bench" => exit(cmd_bench(rest)),
+        "baseline" => exit(cmd_baseline(rest)),
         _ if cmd == "scan" || cmd.starts_with('-') => {
             let mut path: Option<PathBuf> = None;
             let mut json = false;
+            let mut sarif = false;
             let mut strict = false;
+            let mut price = default_price_per_m_tokens();
+            let mut baseline_path: Option<PathBuf> = None;
             let mut color_enabled =
                 std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
-            for a in rest.iter().chain(std::iter::once(&args[0])) {
-                match a.as_str() {
+            // Tokens after `scan` (plus a leading flag when no subcommand
+            // is given, e.g. bare `contextguard --json`).
+            let mut tokens: Vec<&String> = Vec::new();
+            if cmd.starts_with('-') {
+                tokens.push(&args[0]);
+            }
+            tokens.extend(rest.iter());
+            let mut i = 0;
+            while i < tokens.len() {
+                match tokens[i].as_str() {
                     "--json" => json = true,
+                    "--sarif" => sarif = true,
                     "--strict" => strict = true,
                     "--no-color" => color_enabled = false,
+                    "--baseline" => {
+                        i += 1;
+                        match tokens.get(i) {
+                            Some(v) => baseline_path = Some(PathBuf::from(v.as_str())),
+                            None => {
+                                eprintln!("--baseline needs a file path");
+                                exit(2);
+                            }
+                        }
+                    }
+                    "--price-per-mtok" | "--price-per-m-tokens" => {
+                        i += 1;
+                        match tokens
+                            .get(i)
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| *v > 0.0)
+                        {
+                            Some(v) => price = v,
+                            None => {
+                                eprintln!(
+                                    "--price-per-mtok needs a positive number, e.g. --price-per-mtok 15"
+                                );
+                                exit(2);
+                            }
+                        }
+                    }
                     s if !s.starts_with('-') && path.is_none() && s != "scan" => {
                         path = Some(PathBuf::from(s));
                     }
                     _ => {}
                 }
+                i += 1;
+            }
+            if json && sarif {
+                eprintln!("Choose only one output format: --json or --sarif");
+                exit(2);
             }
             let root = path.unwrap_or_else(|| PathBuf::from("."));
             if !root.exists() {
                 eprintln!("Path does not exist: {}", root.display());
                 exit(2);
             }
-            let r = scan(&root);
-            if json {
+            let mut opts = ScanOptions {
+                price_per_m_tokens_usd: price,
+                baseline_fingerprints: None,
+            };
+            if let Some(bp) = &baseline_path {
+                match load_baseline_fingerprints(bp) {
+                    Ok(set) => opts.baseline_fingerprints = Some(set),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        exit(2);
+                    }
+                }
+            }
+            let r = scan_with_options(&root, &opts);
+            if sarif {
+                print_sarif(&r);
+            } else if json {
                 print_json(&r);
             } else {
                 print_human(
@@ -1474,6 +1874,7 @@ mod tests {
             "token = process.env.MY_TOKEN",
             "password = get_password_from_vault()",
             "max_tokens = 4096",
+            "price_per_m_tokens_usd: opts.price_per_m_tokens_usd,",
         ] {
             assert!(
                 generic_assignment(line, &line.to_ascii_lowercase()).is_none(),
@@ -1511,6 +1912,16 @@ mod tests {
         let mut findings = Vec::new();
         scan_content("id_rsa", Path::new("id_rsa"), &pem, &mut findings);
         assert!(findings.iter().any(|f| f.kind == "private-key"));
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_line_insensitive() {
+        assert_eq!(fnv1a_hex(""), "cbf29ce484222325");
+        let a = Finding::new("high", "hardcoded-secret", "a.py", 3, "msg", "prev");
+        let b = Finding::new("high", "hardcoded-secret", "a.py", 99, "msg", "prev");
+        assert_eq!(finding_fingerprint(&a), finding_fingerprint(&b));
+        let c = Finding::new("high", "hardcoded-secret", "b.py", 3, "msg", "prev");
+        assert_ne!(finding_fingerprint(&a), finding_fingerprint(&c));
     }
 
     #[test]

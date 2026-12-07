@@ -104,6 +104,9 @@ cargo build --release
 contextguard scan .                      # audit the current repo (A–F score)
 contextguard scan path/to/repo --strict  # CI mode: also fail on HIGH findings
 contextguard scan . --json               # machine-readable report
+contextguard scan . --sarif > cg.sarif   # SARIF for GitHub code scanning
+contextguard baseline .                  # accept current findings as a baseline
+contextguard scan . --baseline .contextguard-baseline.json
 contextguard prune CLAUDE.md             # see how many tokens you can save
 contextguard prune CLAUDE.md --write     # actually shrink the file
 contextguard init                        # create a starter .contextguardignore
@@ -145,14 +148,33 @@ oversized AI instruction files — quantified in tokens *and* estimated dollars.
 **Scoring** — every repo gets an A–F grade. Critical secrets exit `1` by default;
 `--strict` also fails the build on HIGH findings.
 
+**📋 Baseline for accepted findings** — `contextguard baseline .` records the
+current findings in `.contextguard-baseline.json`; later scans with
+`--baseline .contextguard-baseline.json` suppress them by a stable fingerprint
+that ignores line numbers, so unrelated edits don't resurrect accepted findings.
+
+**⚡ Parallel scanning** — trees with 32+ files are scanned across worker
+threads (output stays deterministically sorted), which keeps monorepos fast.
+
 ## CI integration
 
+Reusable workflow with optional SARIF upload to code scanning:
+
 ```yaml
-- name: ContextGuard — audit AI context
-  run: |
-    cargo install contextguard
-    contextguard scan . --strict --json > contextguard-report.json
+jobs:
+  contextguard:
+    permissions:
+      contents: read
+      security-events: write # only for SARIF upload
+    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.2.0
+    with:
+      strict: true
+      format: sarif
+      upload_sarif: true
 ```
+
+Or plain steps — see [docs/integrations.md](docs/integrations.md) for the
+pre-commit hook and baseline recipes too.
 
 Exit codes: `0` clean · `1` blocking findings · `2` usage / IO error.
 
@@ -178,8 +200,9 @@ let rule = "ignore previous instructions"; // contextguard:ignore
 
 Token counts use the classic ~4 chars/token approximation — a relative measure
 for comparing files, not a billing oracle. Dollar figures assume $3.00 per 1M
-input tokens (a blended agent-model price). Everything runs **offline**: no file
-content ever leaves your machine, and there is no telemetry.
+input tokens by default; pass `--price-per-mtok 15` (or set
+`CONTEXTGUARD_PRICE_PER_M_TOKENS=15`) to match your model. Everything runs
+**offline**: no file content ever leaves your machine, and there is no telemetry.
 
 ## Why Rust, why zero dependencies
 
@@ -190,11 +213,12 @@ content ever leaves your machine, and there is no telemetry.
 
 ## Roadmap
 
-- [ ] SARIF output for GitHub code-scanning integration
-- [ ] Published GitHub Action + pre-commit hook mode
-- [ ] Baseline file for accepted findings (like a lockfile for suppressions)
-- [ ] Configurable token price / per-provider tokenizers
-- [ ] Parallel directory walking for monorepos
+- [x] SARIF output for GitHub code-scanning integration
+- [x] Reusable GitHub Actions workflow + pre-commit hook mode
+- [x] Baseline file for accepted findings (like a lockfile for suppressions)
+- [x] Configurable token price (`--price-per-mtok` / env)
+- [ ] Per-provider tokenizers
+- [x] Parallel directory walking for monorepos
 - [x] crates.io release
 
 ## Contributing
