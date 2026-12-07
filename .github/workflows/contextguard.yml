@@ -25,7 +25,7 @@ on:
         default: "."
         type: string
       base:
-        description: "Base ref for diff mode (only introduced findings). Empty = full scan. Tip: ${{ github.base_ref }} on pull_request events."
+        description: "Base ref for diff mode (only introduced findings). Empty = full scan. Tip: pass github.base_ref on pull_request events."
         required: false
         default: ""
         type: string
