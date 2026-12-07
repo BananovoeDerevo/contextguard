@@ -4,6 +4,14 @@ All notable changes to ContextGuard are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — 2026-12-07
+
+### Added
+
+- Published on crates.io: `cargo install contextguard`.
+- Animated demo GIF in the README.
+- Launch drafts under `docs/launch/`.
+
 ## [0.1.0] — 2026-12-07
 
 First public release.

@@ -6,6 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.74%2B-orange.svg)](https://www.rust-lang.org/)
 [![Latest release](https://img.shields.io/github/v/release/BananovoeDerevo/contextguard)](https://github.com/BananovoeDerevo/contextguard/releases)
+[![Crates.io](https://img.shields.io/crates/v/contextguard.svg)](https://crates.io/crates/contextguard)
+[![Docs.rs](https://img.shields.io/badge/docs.rs-contextguard-blue)](https://docs.rs/contextguard)
 
 Your coding agent reads **your entire repository** before it writes a line of code.
 Context is the new attack surface — and the new bill.
@@ -16,6 +18,10 @@ hiding in your context, the prompt injections smuggled into third-party files,
 and the bloated lockfiles silently burning thousands of tokens per run.
 
 Zero dependencies. Fully offline. One static binary.
+
+<p align="center">
+  <img src="docs/demo.gif" alt="ContextGuard demo: scanning a dangerous fixture scores 43 (F) — leaked AWS key, hardcoded password, prompt injection and a 52k-token lockfile — while a clean repo scores 100 (A)" width="900">
+</p>
 
 ---
 
@@ -70,7 +76,13 @@ fake. **Never** commit files like that with real values.
 
 ## Install
 
-From source (Rust 1.74+):
+Via crates.io (Rust 1.74+):
+
+```bash
+cargo install contextguard
+```
+
+Or from source:
 
 ```bash
 cargo install --git https://github.com/BananovoeDerevo/contextguard --locked
@@ -138,7 +150,7 @@ oversized AI instruction files — quantified in tokens *and* estimated dollars.
 ```yaml
 - name: ContextGuard — audit AI context
   run: |
-    cargo install --git https://github.com/BananovoeDerevo/contextguard --locked
+    cargo install contextguard
     contextguard scan . --strict --json > contextguard-report.json
 ```
 
@@ -183,7 +195,7 @@ content ever leaves your machine, and there is no telemetry.
 - [ ] Baseline file for accepted findings (like a lockfile for suppressions)
 - [ ] Configurable token price / per-provider tokenizers
 - [ ] Parallel directory walking for monorepos
-- [ ] crates.io release
+- [x] crates.io release
 
 ## Contributing
 

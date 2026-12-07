@@ -5,3 +5,6 @@ examples/dangerous
 # The README quotes real scanner output, including example findings.
 # Same fixture exception as above.
 README.md
+
+# Launch drafts quote example findings on purpose.
+docs/launch
