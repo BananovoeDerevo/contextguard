@@ -1,0 +1,22 @@
+name: ContextGuard (self)
+
+# Dogfood the reusable workflow published in this repo, including the
+# SARIF upload path. The scan itself also runs inside the main CI job.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  contextguard:
+    uses: ./.github/workflows/contextguard.yml
+    with:
+      strict: true
+      format: sarif
+      upload_sarif: true
