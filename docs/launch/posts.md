@@ -89,7 +89,8 @@ I dogfooded my scanner until it flagged itself: building a std-only Rust CLI to 
 > https://github.com/BananovoeDerevo/contextguard
 >
 > Roast my heuristics — false positives in the wild are the thing I most want
-> reports on. What would you add: SARIF output? a baseline file?
+> reports on. What would you add next: per-provider tokenizers? a diff
+> mode against a base branch?
 
 ---
 
