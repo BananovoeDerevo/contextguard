@@ -143,6 +143,8 @@ fn sarif_baseline_and_price() {
             "baseline.json",
             "--price-per-mtok",
             "15",
+            "--chars-per-token",
+            "2",
         ],
         &dir,
     );
@@ -161,6 +163,11 @@ fn sarif_baseline_and_price() {
     assert!(
         stdout.contains("\"price_per_m_tokens_usd\": 15"),
         "price not applied: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"chars_per_token\": 2"),
+        "chars-per-token not applied: {}",
         stdout
     );
 
@@ -233,6 +240,83 @@ fn diff_mode_only_introduced_findings() {
     );
     assert!(!stdout.contains("\"path\": \"app.py\""), "json: {}", stdout);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_staged_and_pure_rename() {
+    let secret_line = format!("API_SECRET = \"{}\"\n", "x9Qz-mB7vK2pL8wR4tY6nH3sD5fG"); // contextguard:ignore
+
+    // Pure rename: content (incl. a pre-existing secret) only moved.
+    let dir = temp_dir("diffrename");
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["config", "user.email", "test@example.invalid"]);
+    git(&dir, &["config", "user.name", "ContextGuard Test"]);
+    fs::write(dir.join("app.py"), format!("x = 1\n{}", secret_line)).unwrap();
+    git(&dir, &["add", "."]);
+    git(
+        &dir,
+        &["commit", "-q", "-m", "base with a pre-existing secret"],
+    );
+    git(&dir, &["mv", "app.py", "renamed.py"]);
+
+    let out = run(&["diff", ".", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "pure rename diff: {}", stdout);
+    assert!(stdout.contains("\"findings\": []"), "rename: {}", stdout);
+    assert!(stdout.contains("\"changed_files\": 1"), "json: {}", stdout);
+
+    // Appending a NEW secret line to the renamed file is reported (line 3),
+    // while the pre-existing identical secret on line 2 stays out.
+    let mut content = fs::read_to_string(dir.join("renamed.py")).unwrap();
+    content.push_str(&secret_line);
+    fs::write(dir.join("renamed.py"), &content).unwrap();
+    let out = run(&["diff", ".", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\"path\": \"renamed.py\""),
+        "json: {}",
+        stdout
+    );
+    assert!(stdout.contains("\"line\": 3"), "json: {}", stdout);
+    assert!(!stdout.contains("\"line\": 2"), "json: {}", stdout);
+    let _ = fs::remove_dir_all(&dir);
+
+    // --staged: only staged changes; unstaged edits are invisible.
+    let dir = temp_dir("diffstaged");
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["config", "user.email", "test@example.invalid"]);
+    git(&dir, &["config", "user.name", "ContextGuard Test"]);
+    fs::write(dir.join("app.py"), "x = 1\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+
+    let mut app = fs::read_to_string(dir.join("app.py")).unwrap();
+    app.push_str(&secret_line); // unstaged
+    fs::write(dir.join("app.py"), &app).unwrap();
+    fs::write(dir.join("staged.py"), &secret_line).unwrap();
+    git(&dir, &["add", "staged.py"]);
+
+    let out = run(&["diff", ".", "--staged", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "staged diff: {}", stdout);
+    assert!(
+        stdout.contains("\"path\": \"staged.py\""),
+        "json: {}",
+        stdout
+    );
+    assert!(!stdout.contains("\"path\": \"app.py\""), "json: {}", stdout);
+    assert!(stdout.contains("[staged]"), "json: {}", stdout);
+
+    // Worktree diff sees both.
+    let out = run(&["diff", ".", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"path\": \"app.py\""), "json: {}", stdout);
+    assert!(
+        stdout.contains("\"path\": \"staged.py\""),
+        "json: {}",
+        stdout
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

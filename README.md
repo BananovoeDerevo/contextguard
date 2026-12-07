@@ -66,7 +66,7 @@ And ContextGuard's own repository (which dogfoods the tool in CI)?
 
 ```console
 $ contextguard scan . --strict
-  SCORE  100 (A)  —  SAFE TO FEED TO YOUR AGENT
+  SCORE  96 (A)  —  SAFE TO FEED TO YOUR AGENT
 ```
 
 Every credential in the demo is a vendor-documentation example or an invented
@@ -108,6 +108,7 @@ contextguard scan . --sarif > cg.sarif   # SARIF for GitHub code scanning
 contextguard baseline .                  # accept current findings as a baseline
 contextguard scan . --baseline .contextguard-baseline.json
 contextguard diff . --base main          # only what this change introduced
+contextguard diff . --staged             # only what's staged right now
 contextguard prune CLAUDE.md             # see how many tokens you can save
 contextguard prune CLAUDE.md --write     # actually shrink the file
 contextguard init                        # create a starter .contextguardignore
@@ -159,7 +160,8 @@ threads (output stays deterministically sorted), which keeps monorepos fast.
 
 **🔀 Diff mode** — `contextguard diff . --base main` scans only changed files
 and reports only findings on lines your change introduced (merge-base
-semantics, untracked files included). Pre-existing issues in untouched code
+semantics, untracked files included; `--staged` limits it to the index).
+Pre-existing issues in untouched code — including in purely renamed files —
 don't block your PR; the ones you just wrote do.
 
 ## CI integration
@@ -172,7 +174,7 @@ jobs:
     permissions:
       contents: read
       security-events: write # only for SARIF upload
-    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.3.0
+    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.4.0
     with:
       strict: true
       format: sarif
@@ -206,10 +208,13 @@ let rule = "ignore previous instructions"; // contextguard:ignore
 ## How estimates work
 
 Token counts use the classic ~4 chars/token approximation — a relative measure
-for comparing files, not a billing oracle. Dollar figures assume $3.00 per 1M
-input tokens by default; pass `--price-per-mtok 15` (or set
-`CONTEXTGUARD_PRICE_PER_M_TOKENS=15`) to match your model. Everything runs
-**offline**: no file content ever leaves your machine, and there is no telemetry.
+for comparing files, not a billing oracle. Calibrate the density to your
+tokenizer with `--chars-per-token 3.5` (or `CONTEXTGUARD_CHARS_PER_TOKEN`);
+exact BPE vocabularies are deliberately out of scope for a zero-dependency
+binary. Dollar figures assume $3.00 per 1M input tokens by default; pass
+`--price-per-mtok 15` (or set `CONTEXTGUARD_PRICE_PER_M_TOKENS=15`) to match
+your model. Everything runs **offline**: no file content ever leaves your
+machine, and there is no telemetry.
 
 ## Why Rust, why zero dependencies
 
@@ -225,7 +230,8 @@ input tokens by default; pass `--price-per-mtok 15` (or set
 - [x] Baseline file for accepted findings (like a lockfile for suppressions)
 - [x] Configurable token price (`--price-per-mtok` / env)
 - [x] Diff mode against a base ref (introduced findings only)
-- [ ] Per-provider tokenizers
+- [x] Calibratable token density (`--chars-per-token`); exact BPE
+      vocabularies deliberately out of scope (zero-dependency constraint)
 - [x] Parallel directory walking for monorepos
 - [x] crates.io release
 

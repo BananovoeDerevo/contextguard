@@ -4,6 +4,24 @@ All notable changes to ContextGuard are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-07
+
+### Added
+
+- `diff --staged`: compare the index instead of the working tree (the
+  right mode for pre-commit hooks; the shipped hook now uses it).
+- `--chars-per-token N` (and `CONTEXTGUARD_CHARS_PER_TOKEN`) to calibrate
+  token-density estimates to a provider/language instead of the default
+  ~4 chars/token. Exact BPE vocabularies are deliberately out of scope
+  for a zero-dependency binary; calibration against real tokenizer
+  counts is the supported path.
+
+### Fixed
+
+- Pure renames/mode changes in diff mode no longer surface pre-existing
+  findings: tracked files now default to an empty added-line set, and
+  only diff hunks populate it (new/untracked files stay "all lines").
+
 ## [0.3.0] — 2026-12-07
 
 ### Added

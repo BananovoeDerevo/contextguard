@@ -89,7 +89,7 @@ I dogfooded my scanner until it flagged itself: building a std-only Rust CLI to 
 > https://github.com/BananovoeDerevo/contextguard
 >
 > Roast my heuristics — false positives in the wild are the thing I most want
-> reports on. What would you add next: per-provider tokenizers? A hosted
+> reports on. What would you add next: exact BPE token counting? A hosted
 > demo you can point at any public repo?
 
 ---

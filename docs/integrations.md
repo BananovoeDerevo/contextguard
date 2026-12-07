@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: read
       security-events: write # only needed for SARIF upload
-    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.3.0
+    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.4.0
     with:
       strict: true
       format: sarif
@@ -73,7 +73,7 @@ the point of `--strict`.
 ```yaml
 repos:
   - repo: https://github.com/BananovoeDerevo/contextguard
-    rev: v0.3.0
+    rev: v0.4.0
     hooks:
       - id: contextguard
 ```
@@ -92,7 +92,11 @@ on critical findings, override the args:
 ```bash
 contextguard diff . --base main   # vs merge-base(main, HEAD), incl. untracked
 contextguard diff .               # uncommitted changes vs HEAD
+contextguard diff . --staged      # staged (index) changes only — pre-commit style
 ```
+
+Pure renames and mode changes introduce no lines, so they report no
+findings even if the moved file already contained issues.
 
 Only changed files are scanned, and only findings on introduced lines are
 reported — a secret that already lives on an untouched line won't block your
@@ -126,4 +130,8 @@ contextguard scan . --price-per-mtok 15
 export CONTEXTGUARD_PRICE_PER_M_TOKENS=15
 ```
 
-`prune` accepts the same flag.
+Calibrate token density the same way (`--chars-per-token 3.5`, or
+`CONTEXTGUARD_CHARS_PER_TOKEN=3.5`): measure your real tokenizer's counts
+on a sample file, divide characters by tokens, and pin the result.
+
+`prune` accepts both flags.
