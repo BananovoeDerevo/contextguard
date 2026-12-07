@@ -1336,7 +1336,7 @@ fn rule_description(kind: &str) -> &'static str {
 
 /// SARIF 2.1.0 output — uploadable to GitHub code scanning:
 /// `contextguard scan . --sarif > cg.sarif` +
-/// `github/codeql-action/upload-sarif@v3` with `sarif_file: cg.sarif`.
+/// `github/codeql-action/upload-sarif@v4` with `sarif_file: cg.sarif`.
 fn print_sarif(r: &ScanResult) {
     // Unique rules, in first-seen (severity-sorted) order, with the worst
     // level observed for that kind as the rule default.

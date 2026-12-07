@@ -50,7 +50,7 @@ Equivalent without the reusable workflow:
 - uses: dtolnay/rust-toolchain@stable
 - run: cargo install contextguard --locked
 - run: contextguard scan . --strict --sarif > contextguard.sarif
-- uses: github/codeql-action/upload-sarif@v3
+- uses: github/codeql-action/upload-sarif@v4
   if: always()
   with:
     sarif_file: contextguard.sarif
