@@ -10,7 +10,7 @@ repository = "https://github.com/BananovoeDerevo/contextguard"
 documentation = "https://github.com/BananovoeDerevo/contextguard#readme"
 readme = "README.md"
 keywords = ["cli", "ai", "llm", "security", "developer-tools"]
-categories = ["command-line-utilities", "development-tools::security"]
+categories = ["command-line-utilities", "development-tools"]
 exclude = ["docs/demo.gif", "examples/dangerous/target"]
 
 [dependencies]
