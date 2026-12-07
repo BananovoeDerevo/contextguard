@@ -20,3 +20,5 @@ jobs:
       strict: true
       format: sarif
       upload_sarif: true
+      # On pull requests: introduced findings only. On push: full scan.
+      base: ${{ github.base_ref }}

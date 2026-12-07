@@ -107,6 +107,7 @@ contextguard scan . --json               # machine-readable report
 contextguard scan . --sarif > cg.sarif   # SARIF for GitHub code scanning
 contextguard baseline .                  # accept current findings as a baseline
 contextguard scan . --baseline .contextguard-baseline.json
+contextguard diff . --base main          # only what this change introduced
 contextguard prune CLAUDE.md             # see how many tokens you can save
 contextguard prune CLAUDE.md --write     # actually shrink the file
 contextguard init                        # create a starter .contextguardignore
@@ -156,6 +157,11 @@ that ignores line numbers, so unrelated edits don't resurrect accepted findings.
 **⚡ Parallel scanning** — trees with 32+ files are scanned across worker
 threads (output stays deterministically sorted), which keeps monorepos fast.
 
+**🔀 Diff mode** — `contextguard diff . --base main` scans only changed files
+and reports only findings on lines your change introduced (merge-base
+semantics, untracked files included). Pre-existing issues in untouched code
+don't block your PR; the ones you just wrote do.
+
 ## CI integration
 
 Reusable workflow with optional SARIF upload to code scanning:
@@ -166,11 +172,12 @@ jobs:
     permissions:
       contents: read
       security-events: write # only for SARIF upload
-    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.2.0
+    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.3.0
     with:
       strict: true
       format: sarif
       upload_sarif: true
+      base: ${{ github.base_ref }} # PR gate: introduced findings only
 ```
 
 Or plain steps — see [docs/integrations.md](docs/integrations.md) for the
@@ -217,6 +224,7 @@ input tokens by default; pass `--price-per-mtok 15` (or set
 - [x] Reusable GitHub Actions workflow + pre-commit hook mode
 - [x] Baseline file for accepted findings (like a lockfile for suppressions)
 - [x] Configurable token price (`--price-per-mtok` / env)
+- [x] Diff mode against a base ref (introduced findings only)
 - [ ] Per-provider tokenizers
 - [x] Parallel directory walking for monorepos
 - [x] crates.io release

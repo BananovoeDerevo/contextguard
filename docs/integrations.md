@@ -22,18 +22,25 @@ jobs:
     permissions:
       contents: read
       security-events: write # only needed for SARIF upload
-    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.2.0
+    uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.3.0
     with:
       strict: true
       format: sarif
       upload_sarif: true
+      base: ${{ github.base_ref }}
 ```
+
+The `base` input switches to diff mode: only files changed against the
+merge-base are scanned, and only findings on introduced lines are reported —
+the right semantics for a PR gate. It also checks out full history
+(`fetch-depth: 0`) automatically.
 
 Inputs:
 
 | Input | Default | Meaning |
 |---|---|---|
 | `path` | `.` | What to scan |
+| `base` | _(empty)_ | Base ref for diff mode (e.g. `${{ github.base_ref }}`) |
 | `strict` | `false` | Fail on HIGH findings too |
 | `format` | `text` | `text`, `json`, or `sarif` |
 | `baseline` | _(empty)_ | Baseline file suppressing accepted findings |
@@ -66,7 +73,7 @@ the point of `--strict`.
 ```yaml
 repos:
   - repo: https://github.com/BananovoeDerevo/contextguard
-    rev: v0.2.0
+    rev: v0.3.0
     hooks:
       - id: contextguard
 ```
@@ -79,6 +86,19 @@ on critical findings, override the args:
       - id: contextguard
         args: [scan, .]
 ```
+
+## Diff mode (PR gates)
+
+```bash
+contextguard diff . --base main   # vs merge-base(main, HEAD), incl. untracked
+contextguard diff .               # uncommitted changes vs HEAD
+```
+
+Only changed files are scanned, and only findings on introduced lines are
+reported — a secret that already lives on an untouched line won't block your
+PR (that's what baselines are for). JSON output includes `diff_base` and
+`changed_files`. Requires `git` on PATH; in the reusable workflow the
+`base` input handles history depth for you.
 
 ## Baseline (accept known findings once)
 

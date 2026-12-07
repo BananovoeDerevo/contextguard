@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::{exit, Command};
 use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -140,6 +140,16 @@ struct ScanResult {
     elapsed_ms: u128,
     price_per_m_tokens_usd: f64,
     suppressed_by_baseline: usize,
+    diff_base: Option<String>,
+    changed_files: usize,
+}
+
+/// Which files/lines a diff scan cares about, keyed by scan-relative path.
+/// `None` value means "every line" (new/untracked files).
+#[derive(Debug, Clone)]
+struct DiffFilter {
+    base_label: String,
+    changed: HashMap<String, Option<HashSet<usize>>>,
 }
 
 /// Knobs for a scan run: token pricing + baseline suppressions.
@@ -147,6 +157,7 @@ struct ScanResult {
 struct ScanOptions {
     price_per_m_tokens_usd: f64,
     baseline_fingerprints: Option<HashSet<String>>,
+    diff: Option<DiffFilter>,
 }
 
 impl Default for ScanOptions {
@@ -154,6 +165,7 @@ impl Default for ScanOptions {
         ScanOptions {
             price_per_m_tokens_usd: default_price_per_m_tokens(),
             baseline_fingerprints: None,
+            diff: None,
         }
     }
 }
@@ -808,6 +820,20 @@ fn scan_content(rel: &str, path: &Path, content: &str, findings: &mut Vec<Findin
 // Walking & scanning
 // ---------------------------------------------------------------------------
 
+fn relative_display(root: &Path, file: &Path) -> String {
+    if root.is_file() {
+        file.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string()
+    } else {
+        file.strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+}
+
 fn collect_files(root: &Path, patterns: &[String]) -> (Vec<PathBuf>, usize) {
     let mut files = Vec::new();
     let mut skipped = 0usize;
@@ -899,17 +925,7 @@ fn process_chunk(files: &[PathBuf], root: &Path) -> (Vec<Finding>, Vec<FileStat>
         }
         total_bytes += raw.len();
         let content = String::from_utf8_lossy(&raw).into_owned();
-        let rel = if root.is_file() {
-            file.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_string()
-        } else {
-            file.strip_prefix(root)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/")
-        };
+        let rel = relative_display(root, file);
         let stat = scan_content(&rel, file, &content, &mut findings);
         stats.push(stat);
     }
@@ -927,7 +943,20 @@ fn scan_with_options(root: &Path, opts: &ScanOptions) -> ScanResult {
     } else {
         Vec::new()
     };
-    let (files, mut skipped) = collect_files(root, &patterns);
+    let (mut files, mut skipped) = collect_files(root, &patterns);
+    // Diff mode: only changed files are scanned at all.
+    let mut diff_changed_files = 0usize;
+    if let Some(diff) = &opts.diff {
+        files.retain(|file| {
+            let rel = relative_display(root, file);
+            if diff.changed.contains_key(&rel) {
+                diff_changed_files += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
     let (mut findings, stats, total_bytes) = if files.len() < 32 {
         // Small repos: thread spawn costs more than it saves.
         let (f, s, sk, b) = process_chunk(&files, root);
@@ -970,6 +999,15 @@ fn scan_with_options(root: &Path, opts: &ScanOptions) -> ScanResult {
         let before = findings.len();
         findings.retain(|f| !set.contains(&finding_fingerprint(f)));
         suppressed_by_baseline = before - findings.len();
+    }
+
+    // Diff mode: keep only findings on lines this change introduced.
+    if let Some(diff) = &opts.diff {
+        findings.retain(|f| match diff.changed.get(&f.path) {
+            Some(None) => true,
+            Some(Some(added_lines)) => added_lines.contains(&f.line),
+            None => false,
+        });
     }
 
     let total_tokens: usize = stats.iter().map(|s| s.tokens).sum();
@@ -1034,6 +1072,8 @@ fn scan_with_options(root: &Path, opts: &ScanOptions) -> ScanResult {
         elapsed_ms: start.elapsed().as_millis(),
         price_per_m_tokens_usd: opts.price_per_m_tokens_usd,
         suppressed_by_baseline,
+        diff_base: opts.diff.as_ref().map(|d| d.base_label.clone()),
+        changed_files: diff_changed_files,
     }
 }
 
@@ -1126,6 +1166,14 @@ fn print_human(r: &ScanResult, pal: &Palette) {
             "  {} {} finding(s) suppressed by baseline",
             pal.dim("·"),
             r.suppressed_by_baseline
+        );
+    }
+    if let Some(base) = &r.diff_base {
+        println!(
+            "  {} diff vs {} · {} changed file(s) · introduced findings only",
+            pal.dim("·"),
+            base,
+            r.changed_files
         );
     }
     println!();
@@ -1245,6 +1293,13 @@ fn print_json(r: &ScanResult) {
         "  \"suppressed_by_baseline\": {},\n",
         r.suppressed_by_baseline
     ));
+    match &r.diff_base {
+        Some(base) => {
+            s.push_str(&format!("  \"diff_base\": \"{}\",\n", json_escape(base)));
+        }
+        None => s.push_str("  \"diff_base\": null,\n"),
+    }
+    s.push_str(&format!("  \"changed_files\": {},\n", r.changed_files));
     s.push_str("  \"findings\": [");
     for (i, f) in r.findings.iter().enumerate() {
         if i > 0 {
@@ -1398,6 +1453,188 @@ fn print_sarif(r: &ScanResult) {
 }
 
 // ---------------------------------------------------------------------------
+// Diff mode (git-backed): scan only what this change introduced
+// ---------------------------------------------------------------------------
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git (is git installed?): {}", e))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Parse `git diff --unified=0` output into repo-relative path → added
+/// (new-file) line numbers. Paths with special characters that git quotes
+/// may not match; callers fall back to "all lines" for those files.
+fn parse_added_lines(diff: &str) -> HashMap<String, HashSet<usize>> {
+    let mut map: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut current: Option<String> = None;
+    let mut new_line: Option<usize> = None;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            current = None;
+            new_line = None;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ ") {
+            let p = path.trim();
+            current = if p == "/dev/null" {
+                None
+            } else {
+                Some(
+                    p.strip_prefix("b/")
+                        .unwrap_or(p)
+                        .trim_matches('"')
+                        .to_string(),
+                )
+            };
+            if let Some(c) = &current {
+                map.entry(c.clone()).or_default();
+            }
+            new_line = None;
+            continue;
+        }
+        if line.starts_with("@@ ") && current.is_some() {
+            new_line = line.find(" +").and_then(|plus| {
+                line[plus + 2..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<usize>()
+                    .ok()
+            });
+            continue;
+        }
+        if let (Some(n), Some(c)) = (new_line, &current) {
+            if line.starts_with('+') {
+                map.entry(c.clone()).or_default().insert(n);
+                new_line = Some(n + 1);
+            } else if line.starts_with(' ') {
+                new_line = Some(n + 1);
+            }
+        }
+    }
+    map
+}
+
+fn short_commit(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+fn build_diff_filter(scan_root: &Path, base_arg: Option<&str>) -> Result<DiffFilter, String> {
+    let scan_abs = fs::canonicalize(scan_root)
+        .map_err(|e| format!("cannot resolve {}: {}", scan_root.display(), e))?;
+    let effective_dir = if scan_abs.is_file() {
+        scan_abs
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| scan_abs.clone())
+    } else {
+        scan_abs.clone()
+    };
+    let repo_out = run_git(&effective_dir, &["rev-parse", "--show-toplevel"])?;
+    let repo_root = PathBuf::from(repo_out.trim());
+    let repo_abs = fs::canonicalize(&repo_root)
+        .map_err(|e| format!("cannot resolve repo root {}: {}", repo_root.display(), e))?;
+    let prefix = effective_dir
+        .strip_prefix(&repo_abs)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+
+    let (base_commit, base_label): (Option<String>, String) = match base_arg {
+        Some(reference) => {
+            let resolved = run_git(
+                &effective_dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{commit}}", reference),
+                ],
+            )
+            .map_err(|e| format!("cannot resolve base ref '{}': {}", reference, e.trim()))?;
+            let resolved = resolved.trim().to_string();
+            let commit = run_git(&effective_dir, &["merge-base", reference, "HEAD"])
+                .map(|o| o.trim().to_string())
+                .unwrap_or_else(|_| resolved.clone());
+            let label = format!("{} ({})", reference, short_commit(&commit));
+            (Some(commit), label)
+        }
+        None => match run_git(&effective_dir, &["rev-parse", "HEAD"]) {
+            Ok(hash) => {
+                let h = hash.trim().to_string();
+                let label = format!("HEAD ({})", short_commit(&h));
+                (Some(h), label)
+            }
+            Err(_) => (None, "empty tree (no commits yet)".to_string()),
+        },
+    };
+
+    let to_scan_rel = |repo_rel: &str| -> Option<String> {
+        if prefix.is_empty() {
+            Some(repo_rel.to_string())
+        } else {
+            repo_rel
+                .strip_prefix(&format!("{}/", prefix))
+                .map(|s| s.to_string())
+        }
+    };
+
+    let mut repo_changed: HashSet<String> = HashSet::new();
+    if let Some(commit) = &base_commit {
+        let out = run_git(&effective_dir, &["diff", "--name-only", "-z", commit])?;
+        for p in out.split('\0') {
+            if !p.trim().is_empty() {
+                repo_changed.insert(p.to_string());
+            }
+        }
+    }
+    let untracked = run_git(
+        &effective_dir,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    for p in untracked.split('\0') {
+        if !p.trim().is_empty() {
+            repo_changed.insert(p.to_string());
+        }
+    }
+
+    let mut changed: HashMap<String, Option<HashSet<usize>>> = HashMap::new();
+    for repo_rel in &repo_changed {
+        if !repo_abs.join(repo_rel).is_file() {
+            continue; // deleted since the base
+        }
+        if let Some(scan_rel) = to_scan_rel(repo_rel) {
+            changed.insert(scan_rel, None);
+        }
+    }
+
+    if let Some(commit) = &base_commit {
+        let diff_text = run_git(
+            &effective_dir,
+            &["diff", "--unified=0", "--no-color", commit],
+        )?;
+        for (repo_rel, added) in parse_added_lines(&diff_text) {
+            if let Some(scan_rel) = to_scan_rel(&repo_rel) {
+                if let Some(slot) = changed.get_mut(&scan_rel) {
+                    *slot = Some(added);
+                }
+            }
+        }
+    }
+
+    Ok(DiffFilter {
+        base_label,
+        changed,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Baseline generation
 // ---------------------------------------------------------------------------
 
@@ -1467,6 +1704,51 @@ fn cmd_baseline(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+fn cmd_diff(args: &[String]) -> i32 {
+    let tokens: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let parsed = parse_scan_args(&tokens);
+    if parsed.json && parsed.sarif {
+        eprintln!("Choose only one output format: --json or --sarif");
+        return 2;
+    }
+    let root = parsed.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    if !root.exists() {
+        eprintln!("Path does not exist: {}", root.display());
+        return 2;
+    }
+    let filter = match build_diff_filter(&root, parsed.base.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("diff: {}", e);
+            return 2;
+        }
+    };
+    let mut opts = ScanOptions {
+        price_per_m_tokens_usd: parsed.price,
+        baseline_fingerprints: None,
+        diff: Some(filter),
+    };
+    if let Some(bp) = &parsed.baseline_path {
+        match load_baseline_fingerprints(bp) {
+            Ok(set) => opts.baseline_fingerprints = Some(set),
+            Err(e) => {
+                eprintln!("{}", e);
+                return 2;
+            }
+        }
+    }
+    let r = scan_with_options(&root, &opts);
+    print_scan_result(
+        &r,
+        parsed.json,
+        parsed.sarif,
+        &Palette {
+            enabled: parsed.color_enabled,
+        },
+    );
+    scan_exit_code(&r, parsed.strict)
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,10 +1884,117 @@ fn cmd_prune(args: &[String]) -> i32 {
 // CLI
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct ParsedScan {
+    path: Option<PathBuf>,
+    json: bool,
+    sarif: bool,
+    strict: bool,
+    color_enabled: bool,
+    price: f64,
+    baseline_path: Option<PathBuf>,
+    base: Option<String>,
+}
+
+fn parse_price_value(v: &str) -> f64 {
+    match v.parse::<f64>().ok().filter(|x| *x > 0.0) {
+        Some(x) => x,
+        None => {
+            eprintln!("--price-per-mtok needs a positive number, e.g. --price-per-mtok 15");
+            exit(2);
+        }
+    }
+}
+
+fn parse_scan_args(tokens: &[&str]) -> ParsedScan {
+    let mut out = ParsedScan {
+        path: None,
+        json: false,
+        sarif: false,
+        strict: false,
+        color_enabled: std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
+        price: default_price_per_m_tokens(),
+        baseline_path: None,
+        base: None,
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--json" {
+            out.json = true;
+        } else if tok == "--sarif" {
+            out.sarif = true;
+        } else if tok == "--strict" {
+            out.strict = true;
+        } else if tok == "--no-color" {
+            out.color_enabled = false;
+        } else if let Some(v) = tok.strip_prefix("--baseline=") {
+            out.baseline_path = Some(PathBuf::from(v));
+        } else if tok == "--baseline" {
+            i += 1;
+            match tokens.get(i) {
+                Some(v) => out.baseline_path = Some(PathBuf::from(v)),
+                None => {
+                    eprintln!("--baseline needs a file path");
+                    exit(2);
+                }
+            }
+        } else if let Some(v) = tok.strip_prefix("--base=") {
+            out.base = Some(v.to_string());
+        } else if tok == "--base" {
+            i += 1;
+            match tokens.get(i) {
+                Some(v) => out.base = Some(v.to_string()),
+                None => {
+                    eprintln!("--base needs a ref, e.g. --base main");
+                    exit(2);
+                }
+            }
+        } else if let Some(v) = tok
+            .strip_prefix("--price-per-mtok=")
+            .or_else(|| tok.strip_prefix("--price-per-m-tokens="))
+        {
+            out.price = parse_price_value(v);
+        } else if tok == "--price-per-mtok" || tok == "--price-per-m-tokens" {
+            i += 1;
+            match tokens.get(i) {
+                Some(v) => out.price = parse_price_value(v),
+                None => {
+                    eprintln!("--price-per-mtok needs a positive number, e.g. --price-per-mtok 15");
+                    exit(2);
+                }
+            }
+        } else if !tok.starts_with('-') && out.path.is_none() && tok != "scan" && tok != "diff" {
+            out.path = Some(PathBuf::from(tok));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn print_scan_result(r: &ScanResult, json: bool, sarif: bool, pal: &Palette) {
+    if sarif {
+        print_sarif(r);
+    } else if json {
+        print_json(r);
+    } else {
+        print_human(r, pal);
+    }
+}
+
+fn scan_exit_code(r: &ScanResult, strict: bool) -> i32 {
+    if r.count("critical") > 0 || (strict && r.count("high") > 0) {
+        1
+    } else {
+        0
+    }
+}
+
 const HELP: &str = r#"ContextGuard — audit a repo before your AI agent reads it
 
 USAGE:
   contextguard [scan] [PATH] [OPTIONS]     Scan a directory (default: .)
+  contextguard diff [PATH] [OPTIONS]       Scan only changes vs a base ref
   contextguard baseline [PATH] [OUT]       Record current findings as accepted
   contextguard prune <FILE> [OPTIONS]      Shrink a bloated prompt/instruction file
   contextguard init [PATH]                 Create a starter .contextguardignore
@@ -1617,6 +2006,8 @@ SCAN OPTIONS:
   --sarif             SARIF 2.1.0 output for GitHub code scanning
   --strict            Exit 1 on high findings too (default: exit 1 only on critical)
   --baseline <FILE>   Suppress findings recorded in a baseline file
+  --base <REF>        Diff only: base ref to compare against (default HEAD;
+                      merge-base is used, so this is PR semantics)
   --price-per-mtok N  Input price USD/1M tokens for estimates (default $3,
                       or env CONTEXTGUARD_PRICE_PER_M_TOKENS)
   --no-color          Disable ANSI colors
@@ -1633,6 +2024,8 @@ EXAMPLES:
   contextguard scan examples/dangerous --json
   contextguard scan . --strict --price-per-mtok 15
   contextguard scan . --sarif > contextguard.sarif
+  contextguard diff . --base main
+  contextguard diff .                 (uncommitted changes vs HEAD)
   contextguard baseline .
   contextguard scan . --baseline .contextguard-baseline.json
   contextguard prune CLAUDE.md --write
@@ -1727,76 +2120,37 @@ fn main() {
         "init" => exit(cmd_init(rest)),
         "bench" => exit(cmd_bench(rest)),
         "baseline" => exit(cmd_baseline(rest)),
+        "diff" => exit(cmd_diff(rest)),
         _ if cmd == "scan" || cmd.starts_with('-') => {
-            let mut path: Option<PathBuf> = None;
-            let mut json = false;
-            let mut sarif = false;
-            let mut strict = false;
-            let mut price = default_price_per_m_tokens();
-            let mut baseline_path: Option<PathBuf> = None;
-            let mut color_enabled =
-                std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
             // Tokens after `scan` (plus a leading flag when no subcommand
             // is given, e.g. bare `contextguard --json`).
-            let mut tokens: Vec<&String> = Vec::new();
+            let mut tokens: Vec<&str> = Vec::new();
             if cmd.starts_with('-') {
-                tokens.push(&args[0]);
+                tokens.push(args[0].as_str());
             }
-            tokens.extend(rest.iter());
-            let mut i = 0;
-            while i < tokens.len() {
-                match tokens[i].as_str() {
-                    "--json" => json = true,
-                    "--sarif" => sarif = true,
-                    "--strict" => strict = true,
-                    "--no-color" => color_enabled = false,
-                    "--baseline" => {
-                        i += 1;
-                        match tokens.get(i) {
-                            Some(v) => baseline_path = Some(PathBuf::from(v.as_str())),
-                            None => {
-                                eprintln!("--baseline needs a file path");
-                                exit(2);
-                            }
-                        }
-                    }
-                    "--price-per-mtok" | "--price-per-m-tokens" => {
-                        i += 1;
-                        match tokens
-                            .get(i)
-                            .and_then(|v| v.parse::<f64>().ok())
-                            .filter(|v| *v > 0.0)
-                        {
-                            Some(v) => price = v,
-                            None => {
-                                eprintln!(
-                                    "--price-per-mtok needs a positive number, e.g. --price-per-mtok 15"
-                                );
-                                exit(2);
-                            }
-                        }
-                    }
-                    s if !s.starts_with('-') && path.is_none() && s != "scan" => {
-                        path = Some(PathBuf::from(s));
-                    }
-                    _ => {}
-                }
-                i += 1;
+            tokens.extend(rest.iter().map(|s| s.as_str()));
+            let parsed = parse_scan_args(&tokens);
+            if parsed.base.is_some() {
+                eprintln!(
+                    "--base is only valid with the diff command: contextguard diff . --base <ref>"
+                );
+                exit(2);
             }
-            if json && sarif {
+            if parsed.json && parsed.sarif {
                 eprintln!("Choose only one output format: --json or --sarif");
                 exit(2);
             }
-            let root = path.unwrap_or_else(|| PathBuf::from("."));
+            let root = parsed.path.clone().unwrap_or_else(|| PathBuf::from("."));
             if !root.exists() {
                 eprintln!("Path does not exist: {}", root.display());
                 exit(2);
             }
             let mut opts = ScanOptions {
-                price_per_m_tokens_usd: price,
+                price_per_m_tokens_usd: parsed.price,
                 baseline_fingerprints: None,
+                diff: None,
             };
-            if let Some(bp) = &baseline_path {
+            if let Some(bp) = &parsed.baseline_path {
                 match load_baseline_fingerprints(bp) {
                     Ok(set) => opts.baseline_fingerprints = Some(set),
                     Err(e) => {
@@ -1806,20 +2160,15 @@ fn main() {
                 }
             }
             let r = scan_with_options(&root, &opts);
-            if sarif {
-                print_sarif(&r);
-            } else if json {
-                print_json(&r);
-            } else {
-                print_human(
-                    &r,
-                    &Palette {
-                        enabled: color_enabled,
-                    },
-                );
-            }
-            let blocking = r.count("critical") > 0 || (strict && r.count("high") > 0);
-            exit(if blocking { 1 } else { 0 });
+            print_scan_result(
+                &r,
+                parsed.json,
+                parsed.sarif,
+                &Palette {
+                    enabled: parsed.color_enabled,
+                },
+            );
+            exit(scan_exit_code(&r, parsed.strict));
         }
         other => {
             eprintln!("Unknown command: {}\n\n{}", other, HELP);
@@ -1922,6 +2271,26 @@ mod tests {
         assert_eq!(finding_fingerprint(&a), finding_fingerprint(&b));
         let c = Finding::new("high", "hardcoded-secret", "b.py", 3, "msg", "prev");
         assert_ne!(finding_fingerprint(&a), finding_fingerprint(&c));
+    }
+
+    #[test]
+    fn parse_added_lines_tracks_new_file_numbers() {
+        let diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n\
+                    @@ -1,2 +1,3 @@\n ctx\n+one\n+two\n\
+                    @@ -10,1 +12,2 @@\n+three\n";
+        let map = parse_added_lines(diff);
+        let lines = map.get("a.py").expect("a.py entry");
+        assert_eq!(lines, &HashSet::from([2usize, 3, 12]));
+    }
+
+    #[test]
+    fn parse_scan_args_supports_equals_forms() {
+        let p = parse_scan_args(&["--base=main", "--price-per-mtok=15", "some/path"]);
+        assert_eq!(p.base.as_deref(), Some("main"));
+        assert_eq!(p.price, 15.0);
+        assert_eq!(p.path, Some(PathBuf::from("some/path")));
+        let p2 = parse_scan_args(&["--base", "develop"]);
+        assert_eq!(p2.base.as_deref(), Some("develop"));
     }
 
     #[test]

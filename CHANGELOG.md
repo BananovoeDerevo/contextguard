@@ -4,6 +4,18 @@ All notable changes to ContextGuard are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-07
+
+### Added
+
+- Diff mode: `contextguard diff [PATH] [--base <REF>]` scans only files
+  changed against a base ref (merge-base semantics, untracked files
+  included) and reports only findings on lines the change introduced.
+  Default base is `HEAD` (uncommitted changes). JSON output gains
+  `diff_base` and `changed_files`.
+- Reusable workflow gains a `base` input (full-history checkout + diff
+  mode) for PR gating, and a matching `contextguard-diff` pre-commit hook.
+
 ## [0.2.0] — 2026-12-07
 
 ### Added

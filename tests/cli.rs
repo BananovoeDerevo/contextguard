@@ -9,6 +9,20 @@ fn run(args: &[&str], cwd: &std::path::Path) -> Output {
         .expect("failed to run contextguard")
 }
 
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir =
         std::env::temp_dir().join(format!("contextguard-test-{}-{}", tag, std::process::id()));
@@ -171,6 +185,54 @@ fn parallel_scan_many_files() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success());
     assert!(stdout.contains("\"files_scanned\": 40"), "json: {}", stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_mode_only_introduced_findings() {
+    let dir = temp_dir("diffmode");
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["config", "user.email", "test@example.invalid"]);
+    git(&dir, &["config", "user.name", "ContextGuard Test"]);
+    let secret_line = format!("API_SECRET = \"{}\"\n", "x9Qz-mB7vK2pL8wR4tY6nH3sD5fG"); // contextguard:ignore
+
+    fs::write(dir.join("app.py"), "x = 1\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+
+    // Introduce a secret in the second commit.
+    fs::write(dir.join("app.py"), format!("x = 1\n{}", secret_line)).unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "introduce secret"]);
+
+    // vs HEAD~1 (merge-base semantics): the introduced line is reported.
+    let out = run(&["diff", ".", "--base", "HEAD~1", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "diff vs HEAD~1: {}", stdout);
+    assert!(stdout.contains("\"path\": \"app.py\""), "json: {}", stdout);
+    assert!(stdout.contains("hardcoded-secret"), "json: {}", stdout);
+    assert!(stdout.contains("\"changed_files\": 1"), "json: {}", stdout);
+
+    // vs HEAD with a clean tree: nothing changed, nothing reported.
+    let out = run(&["diff", ".", "--base=HEAD", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "diff vs HEAD: {}", stdout);
+    assert!(stdout.contains("\"findings\": []"), "json: {}", stdout);
+    assert!(stdout.contains("\"changed_files\": 0"), "json: {}", stdout);
+
+    // Untracked files count as new: all of their lines are "introduced",
+    // while the previously committed secret in app.py stays out.
+    fs::write(dir.join("other.py"), &secret_line).unwrap();
+    let out = run(&["diff", ".", "--json"], &dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "diff default: {}", stdout);
+    assert!(
+        stdout.contains("\"path\": \"other.py\""),
+        "json: {}",
+        stdout
+    );
+    assert!(!stdout.contains("\"path\": \"app.py\""), "json: {}", stdout);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

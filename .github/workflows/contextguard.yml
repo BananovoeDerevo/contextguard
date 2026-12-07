@@ -7,11 +7,12 @@ name: ContextGuard
 #       permissions:
 #         contents: read
 #         security-events: write   # needed only for SARIF upload
-#       uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.2.0
+#       uses: BananovoeDerevo/contextguard/.github/workflows/contextguard.yml@v0.3.0
 #       with:
 #         strict: true
 #         format: sarif
 #         upload_sarif: true
+#         base: ${{ github.base_ref }}   # PR gate: introduced findings only
 #
 # See docs/integrations.md for all inputs.
 
@@ -22,6 +23,11 @@ on:
         description: "Path to scan (relative to the caller repo root)"
         required: false
         default: "."
+        type: string
+      base:
+        description: "Base ref for diff mode (only introduced findings). Empty = full scan. Tip: ${{ github.base_ref }} on pull_request events."
+        required: false
+        default: ""
         type: string
       strict:
         description: "Fail on high findings too, not just critical"
@@ -64,6 +70,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Diff mode needs history to find the merge-base.
+          fetch-depth: ${{ inputs.base == '' && 1 || 0 }}
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -82,12 +91,17 @@ jobs:
         id: scan
         env:
           INPUT_PATH: ${{ inputs.path }}
+          INPUT_BASE: ${{ inputs.base }}
           INPUT_STRICT: ${{ inputs.strict }}
           INPUT_FORMAT: ${{ inputs.format }}
           INPUT_BASELINE: ${{ inputs.baseline }}
           INPUT_PRICE: ${{ inputs.price_per_mtok }}
         run: |
-          args=(scan "$INPUT_PATH")
+          if [ -n "$INPUT_BASE" ]; then
+            args=(diff "$INPUT_PATH" --base "$INPUT_BASE")
+          else
+            args=(scan "$INPUT_PATH")
+          fi
           if [ "$INPUT_STRICT" = "true" ]; then args+=(--strict); fi
           if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
           if [ -n "$INPUT_PRICE" ]; then args+=(--price-per-mtok "$INPUT_PRICE"); fi

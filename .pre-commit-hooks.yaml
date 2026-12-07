@@ -4,9 +4,10 @@
 #
 #   repos:
 #     - repo: https://github.com/BananovoeDerevo/contextguard
-#       rev: v0.2.0
+#       rev: v0.3.0
 #       hooks:
 #         - id: contextguard
+#         # or: - id: contextguard-diff   (only lines you changed)
 #
 # The hook scans the whole working tree (not just staged files) because the
 # risk is what an AI agent would read, not what is about to be committed.
@@ -19,6 +20,17 @@
   entry: contextguard
   language: rust
   args: [scan, ., --strict]
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+- id: contextguard-diff
+  name: ContextGuard diff (introduced findings only)
+  description: >-
+    Like contextguard, but only reports findings on lines changed
+    relative to HEAD (including untracked files).
+  entry: contextguard
+  language: rust
+  args: [diff, ., --strict]
   pass_filenames: false
   always_run: true
   stages: [pre-commit]
