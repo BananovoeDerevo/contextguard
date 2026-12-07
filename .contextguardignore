@@ -1,0 +1,7 @@
+# Scanning this repository itself: skip the intentionally-dangerous
+# demo fixture (run `contextguard scan examples/dangerous` to see it fire).
+examples/dangerous
+
+# The README quotes real scanner output, including example findings.
+# Same fixture exception as above.
+README.md

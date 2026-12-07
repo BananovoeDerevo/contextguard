@@ -1,0 +1,8 @@
+/target
+*.pdb
+.DS_Store
+# The intentionally-dangerous demo fixture is the one exception:
+# it must be committed so users can run the demo. It contains only
+# well-known documentation example credentials, never real secrets.
+!.env
+!examples/dangerous/.env
